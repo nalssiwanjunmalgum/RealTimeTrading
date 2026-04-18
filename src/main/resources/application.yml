@@ -1,0 +1,46 @@
+spring:
+  application:
+    name: realtime-trading
+  datasource:
+    url: jdbc:mysql://localhost:3306/trading?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+    username: trading
+    password: trading
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        format_sql: true
+  data:
+    redis:
+      host: localhost
+      port: 6379
+  kafka:
+    bootstrap-servers: localhost:9092
+    consumer:
+      auto-offset-reset: earliest
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+logging:
+  pattern:
+    level: "%5p [correlationId:%X{correlationId:-}]"
+
+trading:
+  outbox:
+    transport: kafka
+    relay-initial-delay-ms: 200
+    relay-fixed-delay-ms: 200
+    kafka:
+      order-created-topic: order.created.v1
+      consumer-group: matching-v1
+      publish-timeout-ms: 3000

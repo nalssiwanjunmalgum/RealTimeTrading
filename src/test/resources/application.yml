@@ -1,0 +1,3 @@
+trading:
+  outbox:
+    transport: in_memory
