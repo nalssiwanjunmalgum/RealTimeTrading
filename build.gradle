@@ -44,4 +44,9 @@ dependencies {
 
 tasks.named('test') {
     useJUnitPlatform()
+    System.properties.findAll { key, value ->
+        key.startsWith('step4.') || key == 'trading.outbox.transport'
+    }.each { key, value ->
+        systemProperty key, value
+    }
 }

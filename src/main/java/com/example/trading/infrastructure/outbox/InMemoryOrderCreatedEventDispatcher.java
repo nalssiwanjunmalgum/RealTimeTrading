@@ -15,7 +15,7 @@ public class InMemoryOrderCreatedEventDispatcher implements OrderCreatedEventDis
     }
 
     @Override
-    public void dispatch(Long outboxEventId, Long orderId) {
+    public void dispatch(Long outboxEventId, Long orderId, Long stockId) {
         matchingService.matchByOrderId(orderId);
     }
 }

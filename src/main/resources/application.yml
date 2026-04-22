@@ -18,6 +18,11 @@ spring:
       port: 6379
   kafka:
     bootstrap-servers: localhost:9092
+    producer:
+      batch-size: 32768
+      compression-type: lz4
+      properties:
+        linger.ms: 5
     consumer:
       auto-offset-reset: earliest
 

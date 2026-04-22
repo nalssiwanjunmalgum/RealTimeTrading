@@ -23,7 +23,9 @@ import com.example.trading.trade.infrastructure.persistence.TradeJpaRepository;
 import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -57,20 +59,28 @@ public class MatchingService {
         this.clock = clock;
     }
 
-    public void match(OrderJpaEntity incomingOrder) {
-        StockJpaEntity stock = stocks.findById(incomingOrder.getStockId())
-                .orElseThrow(() -> new ResourceNotFoundException("stock not found: " + incomingOrder.getStockId()));
-        List<Long> candidateIds = candidateIdsFor(incomingOrder);
+    @Transactional
+    public void matchByOrderId(Long incomingOrderId) {
+        OrderJpaEntity incomingSnapshot = orders.findById(incomingOrderId)
+                .orElse(null);
+        if (incomingSnapshot == null || !isMatchable(incomingSnapshot)) {
+            return;
+        }
+
+        StockJpaEntity stock = stocks.findById(incomingSnapshot.getStockId())
+                .orElseThrow(() -> new ResourceNotFoundException("stock not found: " + incomingSnapshot.getStockId()));
+        List<Long> candidateIds = candidateIdsFor(incomingSnapshot);
         for (Long candidateId : candidateIds) {
-            if (incomingOrder.getRemainingQuantity() == 0) {
-                return;
-            }
-            OrderJpaEntity candidate = orders.findByIdForUpdateSkipLocked(candidateId)
-                    .orElse(null);
-            if (candidate == null) {
+            Map<Long, OrderJpaEntity> lockedOrders = lockOrderPairInAscendingIdOrder(incomingOrderId, candidateId);
+            OrderJpaEntity incomingOrder = lockedOrders.get(incomingOrderId);
+            OrderJpaEntity candidate = lockedOrders.get(candidateId);
+            if (incomingOrder == null || candidate == null) {
                 continue;
             }
-            if (!MATCHABLE_STATUSES.contains(candidate.getStatus()) || candidate.getRemainingQuantity() == 0) {
+            if (!isMatchable(incomingOrder)) {
+                return;
+            }
+            if (!isMatchable(candidate)) {
                 continue;
             }
             if (candidate.getUserId().equals(incomingOrder.getUserId())) {
@@ -82,20 +92,10 @@ public class MatchingService {
             long tradeQuantity = Math.min(incomingOrder.getRemainingQuantity(), candidate.getRemainingQuantity());
             BigDecimal tradePrice = tradePrice(incomingOrder, candidate, stock);
             settle(incomingOrder, candidate, tradePrice, tradeQuantity, stock);
+            if (incomingOrder.getRemainingQuantity() == 0) {
+                return;
+            }
         }
-    }
-
-    @Transactional
-    public void matchByOrderId(Long incomingOrderId) {
-        OrderJpaEntity incomingOrder = orders.findByIdForUpdateSkipLocked(incomingOrderId)
-                .orElse(null);
-        if (incomingOrder == null) {
-            return;
-        }
-        if (!MATCHABLE_STATUSES.contains(incomingOrder.getStatus()) || incomingOrder.getRemainingQuantity() == 0) {
-            return;
-        }
-        match(incomingOrder);
     }
 
     private List<Long> candidateIdsFor(OrderJpaEntity incomingOrder) {
@@ -120,6 +120,31 @@ public class MatchingService {
             return buyLimitPrice(incomingOrder).compareTo(sellLimitPrice(candidate, stock)) >= 0;
         }
         return buyLimitPrice(candidate).compareTo(sellLimitPrice(incomingOrder, stock)) >= 0;
+    }
+
+    private boolean isMatchable(OrderJpaEntity order) {
+        return MATCHABLE_STATUSES.contains(order.getStatus()) && order.getRemainingQuantity() > 0;
+    }
+
+    private Map<Long, OrderJpaEntity> lockOrderPairInAscendingIdOrder(Long firstOrderId, Long secondOrderId) {
+        if (firstOrderId.equals(secondOrderId)) {
+            return Map.of();
+        }
+        long lowerId = Math.min(firstOrderId, secondOrderId);
+        long higherId = Math.max(firstOrderId, secondOrderId);
+
+        OrderJpaEntity lowerLocked = orders.findByIdForUpdate(lowerId).orElse(null);
+        if (lowerLocked == null) {
+            return Map.of();
+        }
+        OrderJpaEntity higherLocked = orders.findByIdForUpdate(higherId).orElse(null);
+        if (higherLocked == null) {
+            return Map.of();
+        }
+        Map<Long, OrderJpaEntity> lockedOrders = new HashMap<>(2);
+        lockedOrders.put(lowerId, lowerLocked);
+        lockedOrders.put(higherId, higherLocked);
+        return lockedOrders;
     }
 
     private BigDecimal tradePrice(OrderJpaEntity incomingOrder, OrderJpaEntity restingOrder, StockJpaEntity stock) {
@@ -147,17 +172,22 @@ public class MatchingService {
         OrderJpaEntity buyOrder = incomingOrder.getSide() == OrderSide.BUY ? incomingOrder : candidate;
         OrderJpaEntity sellOrder = incomingOrder.getSide() == OrderSide.SELL ? incomingOrder : candidate;
 
-        PortfolioJpaEntity buyerPortfolio = portfolios.findByIdForUpdate(buyOrder.getPortfolioId())
-                .orElseThrow(() -> new ResourceNotFoundException("portfolio not found: " + buyOrder.getPortfolioId()));
-        PortfolioJpaEntity sellerPortfolio = portfolios.findByIdForUpdate(sellOrder.getPortfolioId())
-                .orElseThrow(() -> new ResourceNotFoundException("portfolio not found: " + sellOrder.getPortfolioId()));
-        PortfolioStockJpaEntity sellerHolding = portfolioStocks
-                .findByPortfolioIdAndStockIdForUpdate(sellOrder.getPortfolioId(), sellOrder.getStockId())
-                .orElseThrow(() -> new ResourceNotFoundException("seller holding not found"));
-        PortfolioStockJpaEntity buyerHolding = portfolioStocks
-                .findByPortfolioIdAndStockIdForUpdate(buyOrder.getPortfolioId(), buyOrder.getStockId())
-                .orElseGet(() -> portfolioStocks.save(new PortfolioStockJpaEntity(
-                        buyOrder.getPortfolioId(), buyOrder.getStockId(), 0, 0, BigDecimal.ZERO, now)));
+        Map<Long, PortfolioJpaEntity> lockedPortfolios =
+                lockPortfoliosInAscendingIdOrder(buyOrder.getPortfolioId(), sellOrder.getPortfolioId());
+        PortfolioJpaEntity buyerPortfolio = lockedPortfolios.get(buyOrder.getPortfolioId());
+        PortfolioJpaEntity sellerPortfolio = lockedPortfolios.get(sellOrder.getPortfolioId());
+
+        Map<Long, PortfolioStockJpaEntity> lockedHoldings =
+                lockHoldingsInAscendingPortfolioIdOrder(buyOrder, sellOrder);
+        PortfolioStockJpaEntity sellerHolding = lockedHoldings.get(sellOrder.getPortfolioId());
+        if (sellerHolding == null) {
+            throw new ResourceNotFoundException("seller holding not found");
+        }
+        PortfolioStockJpaEntity buyerHolding = lockedHoldings.get(buyOrder.getPortfolioId());
+        if (buyerHolding == null) {
+            buyerHolding = portfolioStocks.save(new PortfolioStockJpaEntity(
+                    buyOrder.getPortfolioId(), buyOrder.getStockId(), 0, 0, BigDecimal.ZERO, now));
+        }
 
         BigDecimal tradeNotional = tradePrice.multiply(BigDecimal.valueOf(tradeQuantity));
         BigDecimal reservedForFill = buyOrder.getReservationPrice().multiply(BigDecimal.valueOf(tradeQuantity));
@@ -173,6 +203,34 @@ public class MatchingService {
         TradeJpaEntity trade = trades.save(new TradeJpaEntity(
                 buyOrder.getId(), sellOrder.getId(), stock.getId(), tradePrice, tradeQuantity, now));
         publishRealtimeUpdates(buyOrder, sellOrder, stock, trade, now);
+    }
+
+    private Map<Long, PortfolioJpaEntity> lockPortfoliosInAscendingIdOrder(Long firstPortfolioId, Long secondPortfolioId) {
+        long lowerId = Math.min(firstPortfolioId, secondPortfolioId);
+        long higherId = Math.max(firstPortfolioId, secondPortfolioId);
+
+        PortfolioJpaEntity lowerLocked = portfolios.findByIdForUpdate(lowerId)
+                .orElseThrow(() -> new ResourceNotFoundException("portfolio not found: " + lowerId));
+        PortfolioJpaEntity higherLocked = portfolios.findByIdForUpdate(higherId)
+                .orElseThrow(() -> new ResourceNotFoundException("portfolio not found: " + higherId));
+
+        Map<Long, PortfolioJpaEntity> lockedPortfolios = new HashMap<>(2);
+        lockedPortfolios.put(lowerId, lowerLocked);
+        lockedPortfolios.put(higherId, higherLocked);
+        return lockedPortfolios;
+    }
+
+    private Map<Long, PortfolioStockJpaEntity> lockHoldingsInAscendingPortfolioIdOrder(
+            OrderJpaEntity buyOrder, OrderJpaEntity sellOrder) {
+        long lowerId = Math.min(buyOrder.getPortfolioId(), sellOrder.getPortfolioId());
+        long higherId = Math.max(buyOrder.getPortfolioId(), sellOrder.getPortfolioId());
+
+        Map<Long, PortfolioStockJpaEntity> lockedHoldings = new HashMap<>(2);
+        portfolioStocks.findByPortfolioIdAndStockIdForUpdate(lowerId, buyOrder.getStockId())
+                .ifPresent(holding -> lockedHoldings.put(lowerId, holding));
+        portfolioStocks.findByPortfolioIdAndStockIdForUpdate(higherId, buyOrder.getStockId())
+                .ifPresent(holding -> lockedHoldings.put(higherId, holding));
+        return lockedHoldings;
     }
 
     private void publishRealtimeUpdates(

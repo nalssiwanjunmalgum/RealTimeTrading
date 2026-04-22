@@ -1,0 +1,48 @@
+%% Phase 9 Kafka 아키텍처/상태전이 다이어그램
+
+flowchart LR
+    C[Client] --> API[Order API]
+    API --> SVC[OrderService<br/>TX-A]
+    SVC --> OUTW[OrderCreatedOutboxWriter<br/>MANDATORY]
+    OUTW --> OTB[(outbox_events<br/>PENDING)]
+
+    OTB --> RELAY[OrderCreatedOutboxRelay<br/>scheduled]
+    RELAY --> PROC[OrderCreatedEventProcessor<br/>TX-B REQUIRES_NEW]
+
+    PROC --> DISP[KafkaOrderCreatedEventDispatcher]
+    DISP --> TOPIC[(Kafka Topic<br/>order.created.v1<br/>key=stockId)]
+
+    TOPIC --> CONS[OrderCreatedKafkaConsumer]
+    CONS --> CSVC[OrderCreatedConsumerService]
+    CSVC --> DEDUPE[(consumed_outbox_events<br/>PK: consumer_group + outbox_event_id)]
+    CSVC --> MATCH[MatchingService]
+    MATCH --> DB[(orders/trades/portfolio)]
+    PROC --> PUB[markPublished]
+    PUB --> OTB
+
+    PROC -->|RetryableOutboxPublishException| RETRY[markRetryableFailed<br/>nextAttemptAt/backoff]
+    RETRY --> OTB
+    PROC -->|max retry 초과| DLQ[markDlqSent]
+    DLQ --> OTB
+    PROC -->|FatalOutboxPublishException| FATAL[markFatalFailed]
+    FATAL --> OTB
+
+    classDef db fill:#e8f4ff,stroke:#2b6cb0,stroke-width:1px,color:#1a365d;
+    classDef tx fill:#fef3c7,stroke:#b45309,stroke-width:1px,color:#78350f;
+    classDef kafka fill:#dcfce7,stroke:#166534,stroke-width:1px,color:#14532d;
+
+    class OTB,DEDUPE,DB db;
+    class SVC,PROC tx;
+    class DISP,TOPIC,CONS kafka;
+
+---
+
+stateDiagram-v2
+    [*] --> PENDING
+    PENDING --> PUBLISHED: publish 성공
+    PENDING --> RETRYABLE_FAILED: retryable 오류
+    RETRYABLE_FAILED --> PENDING: backoff 후 재시도
+    RETRYABLE_FAILED --> DLQ_SENT: 재시도 한도 초과
+    PENDING --> FATAL_FAILED: fatal 오류
+    RETRYABLE_FAILED --> FATAL_FAILED: 오류 분류 전환
+

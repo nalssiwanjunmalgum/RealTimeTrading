@@ -1,17 +1,22 @@
 package com.example.trading.infrastructure.outbox;
 
 import java.time.Duration;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.kafka.KafkaException;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
 
 @Service
 @ConditionalOnProperty(prefix = "trading.outbox", name = "transport", havingValue = "kafka")
 public class KafkaOrderCreatedEventDispatcher implements OrderCreatedEventDispatcher {
+
+    private static final int ORDER_CREATED_SCHEMA_VERSION = 1;
 
     private final KafkaTemplate<String, String> kafkaTemplate;
     private final ObjectMapper objectMapper;
@@ -30,15 +35,23 @@ public class KafkaOrderCreatedEventDispatcher implements OrderCreatedEventDispat
     }
 
     @Override
-    public void dispatch(Long outboxEventId, Long orderId) {
+    public void dispatch(Long outboxEventId, Long orderId, Long stockId) {
         try {
-            String payload = objectMapper.writeValueAsString(new OrderCreatedMessage(outboxEventId, orderId));
-            kafkaTemplate.send(orderCreatedTopic, outboxEventId.toString(), payload)
+            String payload = objectMapper.writeValueAsString(new OrderCreatedMessage(
+                    ORDER_CREATED_SCHEMA_VERSION, outboxEventId, orderId, stockId));
+            kafkaTemplate.send(orderCreatedTopic, stockId.toString(), payload)
                     .get(publishTimeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (JsonProcessingException exception) {
-            throw new IllegalStateException("failed to serialize orderCreated message", exception);
+            throw new FatalOutboxPublishException("failed to serialize orderCreated message", exception);
+        } catch (TimeoutException | KafkaException exception) {
+            throw new RetryableOutboxPublishException("failed to publish orderCreated event to kafka", exception);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new RetryableOutboxPublishException("kafka publish interrupted", exception);
+        } catch (ExecutionException exception) {
+            throw new RetryableOutboxPublishException("failed to publish orderCreated event to kafka", exception);
         } catch (Exception exception) {
-            throw new IllegalStateException("failed to publish orderCreated event to kafka", exception);
+            throw new RetryableOutboxPublishException("failed to publish orderCreated event to kafka", exception);
         }
     }
 }

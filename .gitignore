@@ -44,6 +44,7 @@ bin/
 ##.md
 !README.md
 *.md
+!docs/measurements/*.md
+!docs/measurements/**/*.md
 
 .github/workflows/ci.yml
-

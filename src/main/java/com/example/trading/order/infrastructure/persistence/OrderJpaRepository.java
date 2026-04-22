@@ -15,6 +15,15 @@ public interface OrderJpaRepository extends JpaRepository<OrderJpaEntity, Long> 
 
     Optional<OrderJpaEntity> findByIdAndUserId(Long id, Long userId);
 
+    @Query(value = """
+            select *
+            from orders
+            where id = :id
+              and user_id = :userId
+            for update
+            """, nativeQuery = true)
+    Optional<OrderJpaEntity> findByIdAndUserIdForUpdate(@Param("id") Long id, @Param("userId") Long userId);
+
     List<OrderJpaEntity> findByIdIn(List<Long> ids);
 
     @Query("""
@@ -59,7 +68,7 @@ public interface OrderJpaRepository extends JpaRepository<OrderJpaEntity, Long> 
             select *
             from orders
             where id = :id
-            for update skip locked
+            for update
             """, nativeQuery = true)
-    Optional<OrderJpaEntity> findByIdForUpdateSkipLocked(@Param("id") Long id);
+    Optional<OrderJpaEntity> findByIdForUpdate(@Param("id") Long id);
 }

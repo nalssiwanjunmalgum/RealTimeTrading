@@ -1,3 +1,3 @@
 package com.example.trading.infrastructure.outbox;
 
-public record OrderCreatedMessage(Long outboxEventId, Long orderId) {}
+public record OrderCreatedMessage(Integer schemaVersion, Long outboxEventId, Long orderId, Long stockId) {}

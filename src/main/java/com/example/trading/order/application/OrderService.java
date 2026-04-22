@@ -108,7 +108,7 @@ public class OrderService {
     @CountConcurrencyConflict(component = "order.cancel")
     public OrderView cancel(Long userId, Long orderId) {
         Instant now = Instant.now(clock);
-        OrderJpaEntity order = orders.findByIdAndUserId(orderId, userId)
+        OrderJpaEntity order = orders.findByIdAndUserIdForUpdate(orderId, userId)
                 .orElseThrow(() -> new ResourceNotFoundException("order not found: " + orderId));
         if (order.getRemainingQuantity() <= 0) {
             throw new DomainRuleViolationException("order has no remaining quantity");

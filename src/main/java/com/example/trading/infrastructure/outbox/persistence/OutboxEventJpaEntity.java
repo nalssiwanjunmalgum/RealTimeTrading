@@ -41,6 +41,18 @@ public class OutboxEventJpaEntity {
     @Column(name = "published_at")
     private Instant publishedAt;
 
+    @Column(name = "attempt_count", nullable = false)
+    private int attemptCount;
+
+    @Column(name = "next_attempt_at")
+    private Instant nextAttemptAt;
+
+    @Column(name = "last_error_code", length = 100)
+    private String lastErrorCode;
+
+    @Column(name = "last_error_message", length = 500)
+    private String lastErrorMessage;
+
     protected OutboxEventJpaEntity() {}
 
     public OutboxEventJpaEntity(
@@ -50,7 +62,11 @@ public class OutboxEventJpaEntity {
             String payload,
             OutboxEventStatus status,
             Instant createdAt,
-            Instant publishedAt) {
+            Instant publishedAt,
+            int attemptCount,
+            Instant nextAttemptAt,
+            String lastErrorCode,
+            String lastErrorMessage) {
         this.aggregateType = aggregateType;
         this.aggregateId = aggregateId;
         this.eventType = eventType;
@@ -58,6 +74,10 @@ public class OutboxEventJpaEntity {
         this.status = status;
         this.createdAt = createdAt;
         this.publishedAt = publishedAt;
+        this.attemptCount = attemptCount;
+        this.nextAttemptAt = nextAttemptAt;
+        this.lastErrorCode = lastErrorCode;
+        this.lastErrorMessage = lastErrorMessage;
     }
 
     public static OutboxEventJpaEntity orderCreated(Long orderId, Instant createdAt) {
@@ -68,6 +88,10 @@ public class OutboxEventJpaEntity {
                 Long.toString(orderId),
                 OutboxEventStatus.PENDING,
                 createdAt,
+                null,
+                0,
+                null,
+                null,
                 null);
     }
 
@@ -87,8 +111,47 @@ public class OutboxEventJpaEntity {
         return status;
     }
 
+    public int getAttemptCount() {
+        return attemptCount;
+    }
+
     public void markPublished(Instant publishedAt) {
         this.status = OutboxEventStatus.PUBLISHED;
         this.publishedAt = publishedAt;
+        this.nextAttemptAt = null;
+        this.lastErrorCode = null;
+        this.lastErrorMessage = null;
+    }
+
+    public void markRetryableFailed(String errorCode, String errorMessage, Instant nextAttemptAt) {
+        this.status = OutboxEventStatus.RETRYABLE_FAILED;
+        this.attemptCount += 1;
+        this.nextAttemptAt = nextAttemptAt;
+        this.lastErrorCode = errorCode;
+        this.lastErrorMessage = truncateErrorMessage(errorMessage);
+    }
+
+    public void markDlqSent(String errorCode, String errorMessage) {
+        this.status = OutboxEventStatus.DLQ_SENT;
+        this.lastErrorCode = errorCode;
+        this.lastErrorMessage = truncateErrorMessage(errorMessage);
+        this.nextAttemptAt = null;
+    }
+
+    public void markFatalFailed(String errorCode, String errorMessage) {
+        this.status = OutboxEventStatus.FATAL_FAILED;
+        this.lastErrorCode = errorCode;
+        this.lastErrorMessage = truncateErrorMessage(errorMessage);
+        this.nextAttemptAt = null;
+    }
+
+    private static String truncateErrorMessage(String message) {
+        if (message == null) {
+            return null;
+        }
+        if (message.length() <= 500) {
+            return message;
+        }
+        return message.substring(0, 500);
     }
 }

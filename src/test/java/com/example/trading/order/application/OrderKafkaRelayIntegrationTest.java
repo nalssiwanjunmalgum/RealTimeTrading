@@ -125,10 +125,15 @@ class OrderKafkaRelayIntegrationTest {
         OutboxEventJpaEntity buyCreatedEvent = outboxEvents
                 .findByEventTypeAndPayload("ORDER_CREATED", buy.id().toString())
                 .orElseThrow();
-        OrderCreatedMessage duplicate = new OrderCreatedMessage(buyCreatedEvent.getId(), buy.id());
+        OrderCreatedMessage duplicate = new OrderCreatedMessage(1, buyCreatedEvent.getId(), buy.id(), stock.getId());
         String duplicatePayload =
-                "{\"outboxEventId\":%d,\"orderId\":%d}".formatted(duplicate.outboxEventId(), duplicate.orderId());
-        kafkaTemplate.send("order.created.v1", duplicate.outboxEventId().toString(), duplicatePayload).get();
+                "{\"schemaVersion\":%d,\"outboxEventId\":%d,\"orderId\":%d,\"stockId\":%d}"
+                        .formatted(
+                                duplicate.schemaVersion(),
+                                duplicate.outboxEventId(),
+                                duplicate.orderId(),
+                                duplicate.stockId());
+        kafkaTemplate.send("order.created.v1", duplicate.stockId().toString(), duplicatePayload).get();
         Thread.sleep(300);
 
         OrderJpaEntity persistedSell = orders.findById(sell.id()).orElseThrow();
