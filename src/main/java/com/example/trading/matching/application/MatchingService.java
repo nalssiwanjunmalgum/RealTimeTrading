@@ -1,5 +1,9 @@
 package com.example.trading.matching.application;
 
+import com.example.trading.common.observability.CountedFailure;
+import com.example.trading.common.observability.ConsumeMatchingMetrics;
+import com.example.trading.common.observability.MeasuredOperation;
+import com.example.trading.common.runtime.ConditionalOnServiceRole;
 import com.example.trading.common.domain.ResourceNotFoundException;
 import com.example.trading.order.domain.OrderSide;
 import com.example.trading.order.domain.OrderStatus;
@@ -30,6 +34,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
+@ConditionalOnServiceRole({"all", "matching"})
 public class MatchingService {
 
     private static final List<OrderStatus> MATCHABLE_STATUSES = List.of(OrderStatus.OPEN, OrderStatus.PARTIALLY_FILLED);
@@ -39,6 +44,7 @@ public class MatchingService {
     private final PortfolioStockJpaRepository portfolioStocks;
     private final StockJpaRepository stocks;
     private final TradeJpaRepository trades;
+    private final ConsumeMatchingMetrics consumeMatchingMetrics;
     private final RealtimeUpdatePublisher realtimeUpdatePublisher;
     private final Clock clock;
 
@@ -48,6 +54,7 @@ public class MatchingService {
             PortfolioStockJpaRepository portfolioStocks,
             StockJpaRepository stocks,
             TradeJpaRepository trades,
+            ConsumeMatchingMetrics consumeMatchingMetrics,
             RealtimeUpdatePublisher realtimeUpdatePublisher,
             Clock clock) {
         this.orders = orders;
@@ -55,46 +62,75 @@ public class MatchingService {
         this.portfolioStocks = portfolioStocks;
         this.stocks = stocks;
         this.trades = trades;
+        this.consumeMatchingMetrics = consumeMatchingMetrics;
         this.realtimeUpdatePublisher = realtimeUpdatePublisher;
         this.clock = clock;
     }
 
     @Transactional
+    @MeasuredOperation(metric = "trading.matching.total.duration.aspect", component = "matching-service")
+    @CountedFailure(metric = "trading.matching.failures", component = "matching-service")
     public void matchByOrderId(Long incomingOrderId) {
-        OrderJpaEntity incomingSnapshot = orders.findById(incomingOrderId)
-                .orElse(null);
-        if (incomingSnapshot == null || !isMatchable(incomingSnapshot)) {
-            return;
-        }
+        long matchingStartedAtNs = System.nanoTime();
+        long candidateQueryNanos = 0L;
+        long lockPairNanos = 0L;
+        long settleNanos = 0L;
+        long tradeCount = 0L;
+        boolean success = false;
+        try {
+            OrderJpaEntity incomingSnapshot = orders.findById(incomingOrderId)
+                    .orElse(null);
+            if (incomingSnapshot == null || !isMatchable(incomingSnapshot)) {
+                success = true;
+                return;
+            }
 
-        StockJpaEntity stock = stocks.findById(incomingSnapshot.getStockId())
-                .orElseThrow(() -> new ResourceNotFoundException("stock not found: " + incomingSnapshot.getStockId()));
-        List<Long> candidateIds = candidateIdsFor(incomingSnapshot);
-        for (Long candidateId : candidateIds) {
-            Map<Long, OrderJpaEntity> lockedOrders = lockOrderPairInAscendingIdOrder(incomingOrderId, candidateId);
-            OrderJpaEntity incomingOrder = lockedOrders.get(incomingOrderId);
-            OrderJpaEntity candidate = lockedOrders.get(candidateId);
-            if (incomingOrder == null || candidate == null) {
-                continue;
+            StockJpaEntity stock = stocks.findById(incomingSnapshot.getStockId())
+                    .orElseThrow(() -> new ResourceNotFoundException("stock not found: " + incomingSnapshot.getStockId()));
+            long candidateStartedAtNs = System.nanoTime();
+            List<Long> candidateIds = candidateIdsFor(incomingSnapshot);
+            candidateQueryNanos = System.nanoTime() - candidateStartedAtNs;
+            for (Long candidateId : candidateIds) {
+                long lockPairStartedAtNs = System.nanoTime();
+                Map<Long, OrderJpaEntity> lockedOrders = lockOrderPairInAscendingIdOrder(incomingOrderId, candidateId);
+                lockPairNanos += System.nanoTime() - lockPairStartedAtNs;
+                OrderJpaEntity incomingOrder = lockedOrders.get(incomingOrderId);
+                OrderJpaEntity candidate = lockedOrders.get(candidateId);
+                if (incomingOrder == null || candidate == null) {
+                    continue;
+                }
+                if (!isMatchable(incomingOrder)) {
+                    success = true;
+                    return;
+                }
+                if (!isMatchable(candidate)) {
+                    continue;
+                }
+                if (candidate.getUserId().equals(incomingOrder.getUserId())) {
+                    continue;
+                }
+                if (!isCompatible(incomingOrder, candidate, stock)) {
+                    continue;
+                }
+                long tradeQuantity = Math.min(incomingOrder.getRemainingQuantity(), candidate.getRemainingQuantity());
+                BigDecimal tradePrice = tradePrice(incomingOrder, candidate, stock);
+                long settleStartedAtNs = System.nanoTime();
+                settle(incomingOrder, candidate, tradePrice, tradeQuantity, stock);
+                settleNanos += System.nanoTime() - settleStartedAtNs;
+                tradeCount += 1;
+                if (incomingOrder.getRemainingQuantity() == 0) {
+                    success = true;
+                    return;
+                }
             }
-            if (!isMatchable(incomingOrder)) {
-                return;
-            }
-            if (!isMatchable(candidate)) {
-                continue;
-            }
-            if (candidate.getUserId().equals(incomingOrder.getUserId())) {
-                continue;
-            }
-            if (!isCompatible(incomingOrder, candidate, stock)) {
-                continue;
-            }
-            long tradeQuantity = Math.min(incomingOrder.getRemainingQuantity(), candidate.getRemainingQuantity());
-            BigDecimal tradePrice = tradePrice(incomingOrder, candidate, stock);
-            settle(incomingOrder, candidate, tradePrice, tradeQuantity, stock);
-            if (incomingOrder.getRemainingQuantity() == 0) {
-                return;
-            }
+            success = true;
+        } finally {
+            consumeMatchingMetrics.recordMatchingCandidateQueryDuration(candidateQueryNanos);
+            consumeMatchingMetrics.recordMatchingLockPairDuration(lockPairNanos);
+            consumeMatchingMetrics.recordMatchingSettleDuration(settleNanos);
+            consumeMatchingMetrics.incrementMatchingTrades(tradeCount);
+            consumeMatchingMetrics.recordMatchingTotalDuration(
+                    success ? "success" : "error", System.nanoTime() - matchingStartedAtNs);
         }
     }
 

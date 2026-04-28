@@ -17,14 +17,28 @@ spring:
       host: localhost
       port: 6379
   kafka:
-    bootstrap-servers: localhost:9092
+    bootstrap-servers: localhost:9092,localhost:9094,localhost:9096
     producer:
+      acks: all
       batch-size: 32768
       compression-type: lz4
+      retries: 2147483647
       properties:
+        enable.idempotence: true
         linger.ms: 5
+        request.timeout.ms: 30000
+        delivery.timeout.ms: 120000
+        max.in.flight.requests.per.connection: 1
     consumer:
       auto-offset-reset: earliest
+      enable-auto-commit: false
+      max-poll-records: 50
+      properties:
+        max.poll.interval.ms: 300000
+        session.timeout.ms: 15000
+        heartbeat.interval.ms: 5000
+    listener:
+      ack-mode: manual_immediate
 
 management:
   endpoints:
@@ -41,11 +55,15 @@ logging:
     level: "%5p [correlationId:%X{correlationId:-}]"
 
 trading:
+  runtime:
+    mode: monolith
   outbox:
     transport: kafka
     relay-initial-delay-ms: 200
     relay-fixed-delay-ms: 200
     kafka:
       order-created-topic: order.created.v1
+      order-created-dlq-topic: order.created.v1.dlq
       consumer-group: matching-v1
+      listener-concurrency: 3
       publish-timeout-ms: 3000
